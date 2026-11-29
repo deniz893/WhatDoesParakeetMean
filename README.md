@@ -1,0 +1,2 @@
+# WhatDoesParakeetMean
+Some kanji reader
