@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kanji Reader v9</title>
+<style>
+  :root{--bg:#fff;--fg:#1a1a1a;--mut:#666;--ac:#2557d6;--card:#f3f4f7}
+  @media (prefers-color-scheme:dark){:root{--bg:#121316;--fg:#eee;--mut:#9a9da5;--ac:#7aa2ff;--card:#1e2025}}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif;max-width:640px;margin:auto}
+  h1{font-size:20px;margin:0 0 12px}
+  .btn{display:block;text-align:center;background:var(--ac);color:#fff;padding:14px;border-radius:12px;font-weight:600}
+  .btn2{display:block;width:100%;margin-top:8px;padding:10px;border-radius:10px;border:1px solid var(--ac);background:none;color:var(--ac);font-size:15px}
+  #st{color:var(--mut);font-size:14px;margin:10px 0}
+  #crop{display:none;margin-top:8px}
+  #cv{width:100%;touch-action:none;border-radius:10px;display:block}
+  #pc{width:100%;border-radius:10px;margin-top:8px;border:1px solid var(--mut);background:#fff;display:block}
+  .row{display:flex;gap:8px;align-items:center;margin-top:8px;font-size:14px}
+  .row input[type=range]{flex:1}
+  select{padding:6px;font-size:14px}
+  .hint{color:var(--mut);font-size:13px;margin:4px 0}
+  textarea{width:100%;box-sizing:border-box;min-height:70px;margin-top:12px;padding:8px;font-size:18px;border-radius:10px;border:1px solid var(--mut);background:var(--card);color:var(--fg)}
+  #out{background:var(--card);border-radius:12px;padding:14px;margin-top:12px;font-size:24px;line-height:2.3;display:none}
+  ruby rt{font-size:11px;color:var(--ac)}
+  .w{cursor:pointer;border-radius:4px}
+  .w:active{background:rgba(120,150,255,.3)}
+  .card{background:var(--card);border-radius:12px;padding:12px 14px;margin-top:12px;font-size:15px;display:none}
+  .card a{color:var(--ac)}
+  .card b{font-size:18px}
+</style>
+</head>
+<body>
+<h1>Kanji Reader v9</h1>
+<label class="btn">📷 Take photo<input id="fc" type="file" accept="image/*" capture="environment" hidden></label>
+<label class="btn2" style="text-align:center;box-sizing:border-box">🖼️ Choose existing photo<input id="f" type="file" accept="image/*" hidden></label>
+<div id="st">Starting…</div>
+
+<div id="crop">
+  <div class="hint">1) Drag a box tightly around the text. 2) Adjust until the black-and-white preview shows clean black text. 3) Tap Read.</div>
+  <canvas id="cv"></canvas>
+  <div class="row">
+    <span>Layout</span>
+    <select id="mode"><option value="7">One line</option><option value="6">Several lines</option></select>
+  </div>
+  <div class="row"><span>Threshold</span><input type="range" id="th" min="1" max="254" value="128"></div>
+  <div class="hint">Preview of what the OCR will see:</div>
+  <canvas id="pc"></canvas>
+  <button class="btn2" id="go">Read selected text</button>
+</div>
+
+<textarea id="txt" placeholder="Recognized text appears here. You can also paste Japanese text (for example copied from Google Lens), then tap Analyze."></textarea>
+<button class="btn2" id="re">Analyze text</button>
+<div id="out"></div>
+<div id="tr" class="card"></div>
+<div id="gl" class="card"></div>
+
+<script>
+window.onerror = function (m, src, line) {
+  document.getElementById("st").textContent = "Error: " + m + " (line " + line + ")";
+};
+</script>
+<script>
+const $ = id => document.getElementById(id);
+let tokenizer = null, worker = null;
+const DICTS = ["https://cdn.jsdelivr.net/npm/kuromoji@0.1.2/dict/", "https://unpkg.com/kuromoji@0.1.2/dict/"];
+let sec = 0;
+const timer = setInterval(() => {
+  if (!tokenizer) $("st").textContent = "Loading dictionary… " + (++sec) + "s (about 17 MB, please wait)";
+}, 1000);
+function fail(msg) { clearInterval(timer); $("st").textContent = msg; }
+
+function loadDict(i) {
+  kuromoji.builder({dicPath: DICTS[i]}).build((err, t) => {
+    if (err) {
+      if (i + 1 < DICTS.length) return loadDict(i + 1);
+      return fail("Dictionary failed: " + (err.message || err));
+    }
+    tokenizer = t; clearInterval(timer);
+    $("st").textContent = "Ready. Take a photo or paste text below.";
+  });
+}
+function loadScript(urls) {
+  return new Promise((resolve, reject) => {
+    let i = 0;
+    const next = () => {
+      if (i >= urls.length) return reject(new Error("could not load " + urls[0]));
+      const el = document.createElement("script");
+      el.src = urls[i++];
+      const to = setTimeout(() => { el.onload = el.onerror = null; next(); }, 20000);
+      el.onload = () => { clearTimeout(to); resolve(); };
+      el.onerror = () => { clearTimeout(to); next(); };
+      document.head.appendChild(el);
+    };
+    next();
+  });
+}
+loadScript(["https://cdn.jsdelivr.net/npm/kuromoji@0.1.2/build/kuromoji.js",
+            "https://unpkg.com/kuromoji@0.1.2/build/kuromoji.js"])
+  .then(() => loadDict(0))
+  .catch(() => fail("Could not load the kuromoji script. Check your connection."));
+loadScript(["https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js",
+            "https://unpkg.com/tesseract.js@5.1.1/dist/tesseract.min.js"]).catch(() => {});
+
+/* ---------- furigana ---------- */
+const esc = s => s.replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const kata2hira = s => s.replace(/[\u30A1-\u30F6]/g, c => String.fromCharCode(c.charCodeAt(0) - 0x60));
+const hasKanji = s => /[\u4E00-\u9FFF\u3005]/.test(s);
+function analyze() {
+  if (!tokenizer) { $("st").textContent = "Dictionary still loading…"; return; }
+  const lines = $("txt").value.split("\n").map(l => l.trim()).filter(Boolean);
+  let html = "";
+  for (const line of lines) {
+    for (const t of tokenizer.tokenize(line)) {
+      const s = t.surface_form, r = t.reading;
+      const b = (t.basic_form && t.basic_form !== "*") ? t.basic_form : s;
+      const rd = (r && r !== "*") ? kata2hira(r) : "";
+      const inner = (hasKanji(s) && rd) ? `<ruby>${esc(s)}<rt>${esc(rd)}</rt></ruby>` : esc(s);
+      html += (t.pos === "記号") ? inner : `<span class="w" data-b="${esc(b)}" data-r="${esc(rd)}">${inner}</span>`;
+    }
+    html += "<br>";
+  }
+  $("out").innerHTML = html; $("out").style.display = "block";
+  $("gl").style.display = "none";
+  translateAll(lines);
+}
+
+/* ---------- English: whole-sentence translation + tap-a-word meanings ---------- */
+let trId = 0;
+async function translateAll(lines) {
+  const id = ++trId, box = $("tr");
+  box.style.display = "block"; box.textContent = "Translating…";
+  try {
+    const parts = [];
+    for (const line of lines) {
+      const q = line.slice(0, 150);
+      const r = await fetch("https://api.mymemory.translated.net/get?q=" + encodeURIComponent(q) + "&langpair=ja|en");
+      const j = await r.json();
+      const t = j && j.responseData && j.responseData.translatedText;
+      if (!t || /MYMEMORY WARNING/i.test(t)) throw new Error("limit or no result");
+      parts.push(t);
+    }
+    if (id !== trId) return;
+    box.innerHTML = "<b>English</b> (machine translation, may be rough)<br>" + esc(parts.join(" "));
+  } catch (err) {
+    if (id === trId) box.textContent = "English translation unavailable right now (needs internet). Tap a word for its meaning.";
+  }
+}
+let glId = 0;
+const stripHtml = h => new DOMParser().parseFromString(h, "text/html").body.textContent.trim();
+async function lookup(word, reading) {
+  const id = ++glId, box = $("gl");
+  const link = `<a href="https://jisho.org/search/${encodeURIComponent(word)}" target="_blank" rel="noopener">Open in Jisho</a>`;
+  box.style.display = "block";
+  box.innerHTML = `<b>${esc(word)}</b>${reading ? " (" + esc(reading) + ")" : ""}<br>Looking up…`;
+  try {
+    const r = await fetch("https://en.wiktionary.org/api/rest_v1/page/definition/" + encodeURIComponent(word));
+    if (!r.ok) throw new Error("no entry");
+    const j = await r.json();
+    const entries = [].concat(...Object.values(j)).filter(e => e && /japanese/i.test(e.language || ""));
+    if (!entries.length) throw new Error("no japanese entry");
+    let out = "";
+    for (const e of entries.slice(0, 3)) {
+      const defs = (e.definitions || []).slice(0, 4).map(d => stripHtml(d.definition || "")).filter(Boolean);
+      if (defs.length) out += `<i>${esc(e.partOfSpeech || "")}</i>: ${esc(defs.join("; "))}<br>`;
+    }
+    if (!out) throw new Error("empty");
+    if (id !== glId) return;
+    box.innerHTML = `<b>${esc(word)}</b>${reading ? " (" + esc(reading) + ")" : ""}<br>${out}${link}`;
+  } catch (err) {
+    if (id === glId) box.innerHTML = `<b>${esc(word)}</b>${reading ? " (" + esc(reading) + ")" : ""}<br>No quick meaning found. ${link}`;
+  }
+}
+$("out").addEventListener("click", e => {
+  const w = e.target.closest(".w");
+  if (w) lookup(w.dataset.b, w.dataset.r);
+});
+$("re").addEventListener("click", analyze);
+
+/* ---------- photo, crop, preprocessing ---------- */
+let img = null, sel = null, cs = 1, gray = null, gw = 0, gh = 0, drag = null;
+const cv = $("cv"), cx = cv.getContext("2d"), pc = $("pc"), px = pc.getContext("2d");
+
+function drawBase() {
+  cx.drawImage(img, 0, 0, cv.width, cv.height);
+  if (sel && sel.w > 2) {
+    cx.lineWidth = Math.max(3, cv.width / 250);
+    cx.strokeStyle = "#ff3b30";
+    cx.strokeRect(sel.x, sel.y, sel.w, sel.h);
+  }
+}
+function pos(e) {
+  const b = cv.getBoundingClientRect();
+  return {x: (e.clientX - b.left) * cv.width / b.width, y: (e.clientY - b.top) * cv.height / b.height};
+}
+cv.addEventListener("pointerdown", e => { drag = pos(e); sel = {x: drag.x, y: drag.y, w: 0, h: 0}; cv.setPointerCapture(e.pointerId); });
+cv.addEventListener("pointermove", e => {
+  if (!drag) return;
+  const p = pos(e);
+  sel = {x: Math.min(drag.x, p.x), y: Math.min(drag.y, p.y), w: Math.abs(p.x - drag.x), h: Math.abs(p.y - drag.y)};
+  drawBase();
+});
+cv.addEventListener("pointerup", () => { drag = null; if (!sel || sel.w < 10 || sel.h < 10) { sel = null; drawBase(); } prep(); });
+
+function prep() {
+  if (!img) return;
+  const s = sel ? {x: sel.x / cs, y: sel.y / cs, w: sel.w / cs, h: sel.h / cs} : {x: 0, y: 0, w: img.width, h: img.height};
+  const line = $("mode").value === "7";
+  const k = line ? 80 / s.h : Math.min(1, 1000 / s.w);
+  gw = Math.max(1, Math.round(s.w * k)); gh = Math.max(1, Math.round(s.h * k));
+  const t = document.createElement("canvas"); t.width = gw; t.height = gh;
+  const tx = t.getContext("2d");
+  tx.drawImage(img, s.x, s.y, s.w, s.h, 0, 0, gw, gh);
+  const d = tx.getImageData(0, 0, gw, gh).data;
+  gray = new Uint8Array(gw * gh);
+  for (let i = 0; i < gray.length; i++) gray[i] = (d[i*4] * 0.299 + d[i*4+1] * 0.587 + d[i*4+2] * 0.114) | 0;
+  // Otsu automatic threshold
+  const hist = new Array(256).fill(0); gray.forEach(v => hist[v]++);
+  let sum = 0; for (let i = 0; i < 256; i++) sum += i * hist[i];
+  let sb = 0, wb = 0, max = 0, th = 128; const tot = gray.length;
+  for (let i = 0; i < 256; i++) {
+    wb += hist[i]; if (!wb) continue;
+    const wf = tot - wb; if (!wf) break;
+    sb += i * hist[i];
+    const mb = sb / wb, mf = (sum - sb) / wf, v = wb * wf * (mb - mf) * (mb - mf);
+    if (v > max) { max = v; th = i; }
+  }
+  $("th").value = Math.min(254, Math.max(1, th));
+  render();
+}
+function render() {
+  if (!gray) return;
+  const th = +$("th").value, pad = 30;
+  let bright = 0; for (let i = 0; i < gray.length; i++) if (gray[i] > th) bright++;
+  const flip = bright < gray.length / 2;   // dark background -> make text black on white
+  const im = px.createImageData(gw, gh);
+  for (let i = 0; i < gray.length; i++) {
+    const v = ((gray[i] > th) !== flip) ? 255 : 0;
+    im.data[i*4] = im.data[i*4+1] = im.data[i*4+2] = v; im.data[i*4+3] = 255;
+  }
+  pc.width = gw + 2 * pad; pc.height = gh + 2 * pad;
+  px.fillStyle = "#fff"; px.fillRect(0, 0, pc.width, pc.height);
+  px.putImageData(im, pad, pad);
+}
+$("th").addEventListener("input", render);
+$("mode").addEventListener("change", prep);
+
+function onPick(e) {
+  const file = e.target.files[0]; if (!file) return;
+  const im = new Image();
+  im.onload = () => {
+    img = im; sel = null;
+    cv.width = Math.min(im.width, 1200); cs = cv.width / im.width; cv.height = Math.round(im.height * cs);
+    $("crop").style.display = "block"; drawBase(); prep();
+    $("st").textContent = "Drag a box around the text, then tap Read.";
+  };
+  im.src = URL.createObjectURL(file);
+  e.target.value = "";
+}
+$("f").addEventListener("change", onPick);
+$("fc").addEventListener("change", onPick);
+
+$("go").addEventListener("click", async () => {
+  try {
+    if (typeof Tesseract === "undefined") throw new Error("OCR script not loaded yet or blocked");
+    $("st").textContent = "Reading text (first run downloads the Japanese model)…";
+    if (!worker) worker = await Tesseract.createWorker("jpn");
+    await worker.setParameters({tessedit_pageseg_mode: $("mode").value});
+    const { data } = await worker.recognize(pc);
+    $("txt").value = data.text.split("\n").map(l => l.replace(/\s+/g, "")).filter(Boolean).join("\n");
+    $("st").textContent = "Done. Fix any OCR errors in the box below if needed.";
+    analyze();
+  } catch (err) { $("st").textContent = "OCR failed: " + err.message; }
+});
+</script>
+</body>
+</html>
